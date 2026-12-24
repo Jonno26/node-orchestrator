@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use serialport::{ClearBuffer, SerialPort, SerialPortType};
 
-use crate::protocol::{self, ACK, Command, HEADER_LEN, HeaderError, NACK, Telemetry};
+use crate::protocol::{
+    self, ACK, Command, HEADER_LEN, HeaderError, NACK, NackReason, Telemetry,
+};
 
 /// USB vendor id the gateway firmware reports (`embassy_usb::Config::new(0xc0de, 0xcafe)`).
 pub const GATEWAY_VID: u16 = 0xc0de;
@@ -31,8 +33,9 @@ pub enum ClientError {
     Header(HeaderError),
     /// The request payload is larger than the protocol allows.
     RequestTooLarge,
-    /// The gateway rejected the request or the radio request failed.
-    Nack,
+    /// The request failed; the reason says why, such as
+    /// [`NackReason::UnknownCommand`] or [`NackReason::NodeUnreachable`].
+    Nack(NackReason),
     /// The reply command was neither ACK nor NACK.
     UnexpectedReply(u8),
     /// The node's response could not be decoded for this command.
@@ -46,10 +49,7 @@ impl fmt::Display for ClientError {
             ClientError::Io(err) => write!(f, "I/O error: {err}"),
             ClientError::Header(err) => write!(f, "invalid reply: {err}"),
             ClientError::RequestTooLarge => write!(f, "request payload is too large"),
-            ClientError::Nack => write!(
-                f,
-                "gateway sent NACK (unknown node, bad frame, or the node did not answer)"
-            ),
+            ClientError::Nack(reason) => write!(f, "request failed: {reason}"),
             ClientError::UnexpectedReply(cmd) => write!(f, "unexpected reply command 0x{cmd:02X}"),
             ClientError::MalformedResponse { command, payload } => write!(
                 f,
@@ -143,8 +143,9 @@ impl<P: Read + Write> GatewayClient<P> {
     /// Sends `command` and `data` to node `node_id` and returns the node's response.
     ///
     /// # Errors
-    /// [`ClientError::Nack`] if the gateway rejected the request or the node didn't
-    /// answer. I/O errors include read timeouts.
+    /// [`ClientError::Nack`] with the gateway's reason if the request failed, for
+    /// example [`NackReason::UnknownCommand`] if the node doesn't know `command`. I/O
+    /// errors include read timeouts.
     pub fn request(
         &mut self,
         command: Command,
@@ -166,7 +167,7 @@ impl<P: Read + Write> GatewayClient<P> {
 
         match header.command {
             ACK => Ok(payload),
-            NACK => Err(ClientError::Nack),
+            NACK => Err(ClientError::Nack(NackReason::from_payload(&payload))),
             other => Err(ClientError::UnexpectedReply(other)),
         }
     }
@@ -177,6 +178,45 @@ impl<P: Read + Write> GatewayClient<P> {
         let payload = self.request(command, node_id, &[])?;
         Telemetry::from_bytes(&payload)
             .ok_or(ClientError::MalformedResponse { command, payload })
+    }
+
+    /// Checks whether node `node_id` is alive by sending it [`Command::Ping`].
+    ///
+    /// Returns `Ok(true)` if the node ACKs. Returns `Ok(false)` if the gateway NACKs with
+    /// [`NackReason::NodeUnreachable`] (no answer over the radio) or
+    /// [`NackReason::UnknownNode`] (the id isn't in the gateway's `RX_NODES`).
+    ///
+    /// # Errors
+    /// - Timeouts, I/O errors and invalid replies: the link to the gateway is broken.
+    /// - Any other NACK, such as [`NackReason::UnknownCommand`]: the gateway or node
+    ///   firmware doesn't know `Ping` and needs reflashing.
+    pub fn ping(&mut self, node_id: u8) -> Result<bool, ClientError> {
+        match self.request(Command::Ping, node_id, &[]) {
+            Ok(_) => Ok(true),
+            Err(ClientError::Nack(NackReason::NodeUnreachable | NackReason::UnknownNode)) => {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Pings each of `node_ids` in turn and returns the ones that answered, in the
+    /// same order.
+    ///
+    /// Each missing node takes as long as the gateway's radio retries (about 0.5 s with
+    /// the default `LinkConfig`), so surveying many absent nodes is slow.
+    ///
+    /// # Errors
+    /// Stops at the first error from [`GatewayClient::ping`], because it means the
+    /// gateway isn't answering or the firmware is out of date.
+    pub fn survey(&mut self, node_ids: &[u8]) -> Result<Vec<u8>, ClientError> {
+        let mut available = Vec::new();
+        for &node_id in node_ids {
+            if self.ping(node_id)? {
+                available.push(node_id);
+            }
+        }
+        Ok(available)
     }
 }
 
@@ -246,10 +286,28 @@ mod tests {
         assert_eq!(client.port.tx, [MAGIC, 0x00, 0x01, Command::GetTelemetry as u8, 0x01]);
     }
 
+    /// A NACK frame carrying `reason` as the firmware encodes it.
+    fn nack(reason: u8) -> [u8; 5] {
+        [MAGIC, 0, 1, NACK, reason]
+    }
+
     #[test]
-    fn nack_is_an_error() {
+    fn nack_carries_its_reason() {
+        // 1 = UnknownCommand: the node didn't know the command.
+        let mut client = GatewayClient::new(FakePort::replying(nack(1).to_vec()));
+        assert!(matches!(
+            client.get_telemetry(0x01),
+            Err(ClientError::Nack(NackReason::UnknownCommand))
+        ));
+    }
+
+    #[test]
+    fn nack_without_reason_is_unspecified() {
         let mut client = GatewayClient::new(FakePort::replying(vec![MAGIC, 0, 0, NACK]));
-        assert!(matches!(client.get_telemetry(0x07), Err(ClientError::Nack)));
+        assert!(matches!(
+            client.get_telemetry(0x01),
+            Err(ClientError::Nack(NackReason::Unspecified))
+        ));
     }
 
     #[test]
@@ -260,6 +318,38 @@ mod tests {
             client.get_telemetry(0x01),
             Err(ClientError::MalformedResponse { .. })
         ));
+    }
+
+    #[test]
+    fn survey_keeps_nodes_that_ack_ping() {
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&nack(3)); // node 0: UnknownNode
+        reply.extend_from_slice(&[MAGIC, 0, 0, ACK]); // node 1: alive
+        reply.extend_from_slice(&nack(4)); // node 2: NodeUnreachable
+        reply.extend_from_slice(&[MAGIC, 0, 0, ACK]); // node 3: alive
+        let mut client = GatewayClient::new(FakePort::replying(reply));
+
+        assert_eq!(client.survey(&[0, 1, 2, 3]).unwrap(), [1, 3]);
+        // One Ping per node, each addressed to that node.
+        let probe = |id| [MAGIC, 0x00, 0x01, Command::Ping as u8, id];
+        assert_eq!(client.port.tx, [probe(0), probe(1), probe(2), probe(3)].concat());
+    }
+
+    #[test]
+    fn ping_unknown_to_firmware_is_an_error() {
+        // Old firmware doesn't know Ping: that needs a reflash, not "node missing".
+        let mut client = GatewayClient::new(FakePort::replying(nack(1).to_vec()));
+        assert!(matches!(
+            client.ping(0x01),
+            Err(ClientError::Nack(NackReason::UnknownCommand))
+        ));
+    }
+
+    #[test]
+    fn survey_stops_when_gateway_stops_answering() {
+        // Node 0 answers, then the reply for node 1 never arrives.
+        let mut client = GatewayClient::new(FakePort::replying(vec![MAGIC, 0, 0, ACK]));
+        assert!(matches!(client.survey(&[0, 1]), Err(ClientError::Io(_))));
     }
 
     #[test]

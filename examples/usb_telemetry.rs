@@ -1,10 +1,11 @@
-//! Sends `GetTelemetry` to a node through the gateway's USB CDC-ACM port and prints the
-//! reading.
+//! Sends `GetTelemetry` to nodes through the gateway's USB CDC-ACM port and prints the
+//! readings. Without `--node`, it first surveys `AVAILABLE_NODES` to find which nodes
+//! answer, then asks each of them.
 //!
 //! Flash the `gateway_node` example on the gateway board and `rx_node` on the node, then:
 //!
 //! ```text
-//! cargo run --example usb_telemetry                          # find the gateway, ask node 1
+//! cargo run --example usb_telemetry                          # find the gateway, survey nodes
 //! cargo run --example usb_telemetry -- --node 2              # find the gateway, ask node 2
 //! cargo run --example usb_telemetry -- --port COM4           # use a port by name
 //! cargo run --example usb_telemetry -- -p COM4 -n 0x02       # both
@@ -16,16 +17,13 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use node_orchestrator::client::{DEFAULT_TIMEOUT, GATEWAY_PID, GATEWAY_SERIAL, GATEWAY_VID};
-use node_orchestrator::{GatewayClient, find_gateway_port};
-
-/// Node asked when none is given. Matches `RX1_NODE_ID` in the firmware.
-const DEFAULT_NODE_ID: u8 = 0x01;
+use node_orchestrator::{AVAILABLE_NODES, GatewayClient, find_gateway_port};
 
 /// Printed for `-h` / `--help`.
 fn usage() -> String {
     format!(
         "\
-Ask a node for its temperature and humidity through the radio gateway.
+Ask nodes for their temperature and humidity through the radio gateway.
 
 Usage: usb_telemetry [-p PORT] [-n NODE_ID]
        usb_telemetry -h | --help
@@ -35,7 +33,9 @@ Options:
                       If omitted, the first USB port with VID {GATEWAY_VID:04x},
                       PID {GATEWAY_PID:04x} and serial number \"{GATEWAY_SERIAL}\" is used.
   -n, --node NODE_ID  Node to ask, in decimal (1) or hex (0x01). Must be one of
-                      the gateway's RX_NODES. Default: {DEFAULT_NODE_ID}.
+                      the gateway's RX_NODES. If omitted, the nodes in
+                      AVAILABLE_NODES {AVAILABLE_NODES:?} are surveyed and every
+                      node that answers is asked.
   -h, --help          Print this help and exit.
 
 Options can be given in any order, and as --port=COM4 / --node=2.
@@ -52,7 +52,8 @@ Examples:
 struct Args {
     /// `None` means find the gateway by its USB VID/PID/serial number.
     port: Option<String>,
-    node_id: u8,
+    /// `None` means survey `AVAILABLE_NODES` and ask every node that answers.
+    node_id: Option<u8>,
 }
 
 /// Parses `--port` / `-p` and `--node` / `-n`, each given at most once.
@@ -67,6 +68,7 @@ fn parse_args(args: &[String]) -> Result<Args, Box<dyn Error>> {
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
             _ => (arg.as_str(), None),
         };
+
         let mut value = || {
             inline_value
                 .clone()
@@ -89,10 +91,7 @@ fn parse_args(args: &[String]) -> Result<Args, Box<dyn Error>> {
         }
     }
 
-    Ok(Args {
-        port,
-        node_id: node_id.unwrap_or(DEFAULT_NODE_ID),
-    })
+    Ok(Args { port, node_id })
 }
 
 fn main() -> ExitCode {
@@ -124,9 +123,27 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     println!("Opening {port_name}");
     let mut client = GatewayClient::open(&port_name, DEFAULT_TIMEOUT)?;
 
-    println!("Requesting telemetry from node {node_id}");
-    let telemetry = client.get_telemetry(node_id)?;
-    println!("Node {node_id}: {telemetry}");
+    let nodes = match node_id {
+        Some(id) => vec![id],
+        None => {
+            println!("Surveying nodes {AVAILABLE_NODES:?}");
+            let found = client.survey(&AVAILABLE_NODES)?;
+            if found.is_empty() {
+                return Err("no nodes answered the survey".into());
+            }
+            println!("Found nodes {found:?}");
+            found
+        }
+    };
+
+    for node_id in nodes {
+        match client.get_telemetry(node_id) {
+            Ok(telemetry) => println!("Node {node_id}: {telemetry}"),
+            // A node can drop out between the survey and this request; report it and
+            // carry on with the rest.
+            Err(err) => eprintln!("Node {node_id}: {err}"),
+        }
+    }
 
     Ok(())
 }
