@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Nodes</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%230b7a94'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="bar">
+    <h1><a href="#/">Nodes</a></h1>
+    <p id="counts" class="counts"></p>
+    <button id="scan" type="button">Scan now</button>
+    <p id="gateway" class="gateway"></p>
+  </header>
+  <p id="banner" class="banner" role="alert" hidden></p>
+  <p id="notice" class="notice" role="status"></p>
+
+  <main>
+    <section id="overview" class="tiles" aria-label="All nodes"></section>
+
+    <article id="detail" class="detail" hidden>
+      <a class="back" href="#/">All nodes</a>
+      <header class="detail-head">
+        <div id="detail-name"></div>
+        <button id="ping" type="button">Ping now</button>
+      </header>
+      <dl id="facts" class="facts"></dl>
+
+      <fieldset class="ranges" id="ranges">
+        <legend class="hidden">Time range</legend>
+        <label><input type="radio" name="range" value="1h"><span>1 hour</span></label>
+        <label><input type="radio" name="range" value="24h" checked><span>24 hours</span></label>
+        <label><input type="radio" name="range" value="7d"><span>7 days</span></label>
+      </fieldset>
+
+      <div id="history">
+        <div id="charts"></div>
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Contact</h2>
+            <p id="uptime" class="stats"></p>
+          </div>
+          <div id="timeline"></div>
+          <ul class="key">
+            <li><i class="swatch online"></i>Online</li>
+            <li><i class="swatch offline"></i>Offline</li>
+            <li><i class="swatch unknown"></i>Not checked</li>
+          </ul>
+          <details><summary>Show changes as a table</summary><div id="timeline-table"></div></details>
+        </section>
+      </div>
+
+      <section class="panel">
+        <h2>Command log</h2>
+        <div id="log" class="scroll" tabindex="0" role="region" aria-label="Command log"></div>
+      </section>
+    </article>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

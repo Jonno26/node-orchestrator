@@ -2,8 +2,10 @@
 //!
 //! - [`protocol`]: the USB command frame format, commands and telemetry decoding.
 //! - [`client`]: [`GatewayClient`], which sends commands over the gateway's USB serial port.
+//! - [`monitor`]: the telemetry dashboard: polling, storage and the web server.
 
 pub mod client;
+pub mod monitor;
 pub mod protocol;
 
 pub use client::{ClientError, GatewayClient, find_gateway_port};
